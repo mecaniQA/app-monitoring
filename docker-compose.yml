@@ -34,6 +34,29 @@ services:
       - "3000:3000"
     volumes:
       - grafana_data:/var/lib/grafana
+      - ./grafana/dashboards:/var/lib/grafana/dashboards:ro
+    depends_on:
+      - prometheus
+    restart: unless-stopped
+
+  telemetry-collector:
+    image: python:3.12-slim
+    container_name: mecaniqa-telemetry-collector
+    working_dir: /app
+    volumes:
+      - ./scripts:/app/scripts:ro
+      - ./data:/data
+    command:
+      - python
+      - /app/scripts/coletar_telemetria.py
+      - --prometheus-url
+      - http://prometheus:9090
+      - --output
+      - /data/serie_temporal_3dias.csv
+      - --hours
+      - "72"
+      - --poll-seconds
+      - "300"
     depends_on:
       - prometheus
     restart: unless-stopped

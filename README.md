@@ -7,7 +7,7 @@ Este projeto fornece:
 - **Dockerfiles** e `docker-compose.yml` para subir a **API Django**, o **Prometheus** e o **Grafana** (com o datasource Prometheus já conectado).
 - Um **script gerador de tráfego** (`scripts/gerar_trafego.py`) e um **script de inicialização** (`run.sh`) que sobem o ambiente e disparam requisições contínuas gerando respostas aleatórias `2xx` (sucesso) e `4xx`/`5xx` (erro) com padrão sazonal diário.
 
-> **Nota para os estudantes:** Os **dashboards no Grafana NÃO vêm prontos** — a criação dos dois dashboards (Requisições com Sucesso e Requisições com Erro) e a construção/avaliação dos modelos preditivos são parte do desafio da equipe.
+> Os dashboards de sucesso e erro são provisionados automaticamente. O coletor grava uma janela horária observada pelo Prometheus em `data/serie_temporal_3dias.csv`; os modelos só podem ser executados quando houver 72 horas completas.
 
 ---
 
@@ -29,12 +29,17 @@ app-monitoring/
 │   └── prometheus.yml        # Scrape da API Django a cada 5s
 ├── grafana/
 │   ├── Dockerfile
+│   ├── dashboards/           # Dashboards provisionados de sucesso e erro
 │   └── provisioning/
+│       ├── dashboards/
 │       └── datasources/
-│           └── prometheus.yml
 ├── scripts/
-│   └── gerar_trafego.py      # Gera tráfego contínuo (2xx, 4xx, 5xx)
-├── docker-compose.yml
+│   ├── gerar_trafego.py      # Gera tráfego contínuo (2xx, 4xx, 5xx)
+│   ├── coletar_telemetria.py # Coleta a janela horária do Prometheus
+│   └── treinar_modelos.py    # Avalia baselines e Random Forest
+├── docker-compose.yml        # Inclui o coletor contínuo de telemetria
+├── requirements-ml.txt
+├── tests/                    # Testes de API, coleta e predição
 └── run.sh                    # Sobe a pilha e inicia o gerador de tráfego
 ```
 
@@ -56,9 +61,13 @@ chmod +x run.sh
 ```
 
 Esse comando:
-1. Constrói e sobe os containers `mecaniqa-api`, `mecaniqa-prometheus` e `mecaniqa-grafana`;
+1. Constrói e sobe a API, o Prometheus, o Grafana e o coletor contínuo de telemetria;
 2. Aguarda a API responder em `http://localhost:8000/health/`;
-3. Inicia o script `scripts/gerar_trafego.py` para gerar a série temporal contínua de respostas `2xx`, `4xx` e `5xx`.
+3. Inicia o script `scripts/gerar_trafego.py` para enviar tráfego de teste com respostas `2xx`, `4xx` e `5xx`.
+
+O gerador precisa permanecer ativo durante a coleta. O coletor e o Prometheus ficam em execução nos containers e persistem a telemetria em `data/serie_temporal_3dias.csv`. As amostras só são gravadas quando o alvo API está saudável e a hora tem pelo menos 80% das raspagens esperadas. A coleta consulta uma janela móvel, portanto, os primeiros resultados podem usar histórico já retido no Prometheus.
+
+Os contadores são observações reais da API em execução, mas o script fornecido gera carga sintética com sazonalidade; não interprete essa amostra como tráfego histórico de clientes reais.
 
 ### Opção 2 — Passo a passo manual
 ```bash
@@ -67,6 +76,33 @@ docker compose up -d --build
 
 # 2. Iniciar o gerador de tráfego (deixe rodando durante os 3 dias de coleta)
 python3 scripts/gerar_trafego.py --url http://localhost:8000
+```
+
+O `docker compose up -d` também inicia `telemetry-collector`, que consulta as últimas 72 horas do Prometheus a cada 5 minutos. Para coletar manualmente fora do Compose:
+```bash
+python3 scripts/coletar_telemetria.py --prometheus-url http://localhost:9090
+```
+
+### Dashboards Grafana
+
+Os dashboards **MecâniQA — Requisições com Sucesso** e **MecâniQA — Requisições com Erro** são provisionados automaticamente na pasta MecaniQA do Grafana. Eles exibem a taxa horária recente e o total da última hora. Abra `http://localhost:3000` (admin/admin).
+
+### Modelos preditivos
+
+Instale as dependências de ciência de dados no ambiente Python local e execute o backtest após o coletor reunir 72 pontos horários consecutivos:
+```bash
+python -m pip install -r requirements-ml.txt
+python scripts/treinar_modelos.py --input data/serie_temporal_3dias.csv --output-dir data/resultados
+```
+
+O pipeline limita a entrada às últimas 72 horas completas, calcula os sete baselines e um Random Forest para sucesso e erro e salva métricas MAE/MSE para partições cumulativas de 18, 36, 54 e 72 horas. A avaliação é cronológica (70% de cada partição para treino e 30% para teste); as features de predição usam apenas observações anteriores. Lags e médias móveis que não tenham histórico suficiente são reportados sem métrica (`n_test=0`), em vez de serem preenchidos com valores artificiais. Os arquivos `metricas_modelos.csv` e `comparacao_sucesso.png`/`comparacao_erro.png` são gravados no diretório de resultados.
+
+### Testes automatizados
+
+Instale as dependências da API e do pipeline e execute:
+```bash
+python -m pip install -r api/requirements.txt -r requirements-ml.txt
+python -m unittest discover -s tests -v
 ```
 
 Para parar os containers posteriormente:
@@ -114,41 +150,3 @@ docker compose down
   ```promql
   sum(rate(mecaniqa_api_requests_error_total[5m])) * 60
   ```
-
----
-
-## Exemplo de Coleta dos 3 Dias via API do Prometheus (Python)
-
-Os estudantes podem extrair a série temporal horária diretamente da API HTTP do Prometheus (`/api/v1/query_range`):
-
-```python
-import time
-import urllib.parse
-import urllib.request
-import json
-import pandas as pd
-
-PROM_URL = "http://localhost:9090/api/v1/query_range"
-end = int(time.time())
-start = end - 3 * 24 * 3600  # últimos 3 dias
-
-def fetch_series(promql: str, col_name: str) -> pd.DataFrame:
-    params = urllib.parse.urlencode({
-        "query": promql,
-        "start": start,
-        "end": end,
-        "step": "1h",
-    })
-    with urllib.request.urlopen(f"{PROM_URL}?{params}") as resp:
-        data = json.loads(resp.read().decode())
-    values = data["data"]["result"][0]["values"]
-    df = pd.DataFrame(values, columns=["timestamp", col_name])
-    df["timestamp"] = pd.to_datetime(df["timestamp"], unit="s")
-    df[col_name] = df[col_name].astype(float)
-    return df
-
-df_sucesso = fetch_series("sum(increase(mecaniqa_api_requests_success_total[1h]))", "sucesso")
-df_erro = fetch_series("sum(increase(mecaniqa_api_requests_error_total[1h]))", "erro")
-df = pd.merge(df_sucesso, df_erro, on="timestamp", how="outer").sort_values("timestamp")
-df.to_csv("serie_temporal_3dias.csv", index=False)
-```
